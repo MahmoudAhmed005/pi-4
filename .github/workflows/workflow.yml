@@ -8,9 +8,9 @@ on:
         required: true
         default: 'generic-worker'
       restore_source:
-        description: 'repo | artifact | release | all | none (default: release)'
+        description: 'repo | artifact | release | all | none (default: all)'
         required: true
-        default: 'release'
+        default: 'all'
 
 permissions:
   contents: write
@@ -45,25 +45,19 @@ jobs:
           TARGET_USER: ${{ github.event.inputs.worker_id }}
         run: |
           set -euo pipefail
-
           # ---- Move everything off tmpfs onto the real 140 GB disk ----
           export TMPDIR=/home/runner/tmp
           mkdir -p "$TMPDIR"
-
           echo "=== Disk before cleanup ==="
           df -h / /tmp /home 2>/dev/null || true
-
           # ---- Free ~8 GB of pre-installed SDKs ----
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache 2>/dev/null || true
           sudo rm -rf /usr/local/.ghcup 2>/dev/null || true
           docker system prune -af --volumes 2>/dev/null || true
-
           echo "=== Disk after cleanup ==="
           df -h / /tmp /home 2>/dev/null || true
-
           mkdir -p /home/runner/work
           cd /home/runner/work
-
           CLEAN_TOKEN=$(echo -n "$GH_TOKEN" | tr -d '[:space:]')
           CLEAN_REPO=$(echo -n "$REPO_NAME" | tr -d '[:space:]')
 
@@ -84,14 +78,16 @@ jobs:
 
           validate_and_extract() {
             local tarball="$1" label="$2"
-            if tar -tzf "$tarball" >/dev/null 2>&1; then
-              sudo tar -xzf "$tarball" -C / --no-same-owner --overwrite
-              echo "✅ Restored from $label"
-              return 0
-            else
+            if ! tar -tzf "$tarball" >/dev/null 2>&1; then
               echo "⚠️  $label archive is corrupt, skipping"
               return 1
             fi
+            if sudo tar -xzf "$tarball" -C / --no-same-owner --overwrite; then
+              echo "✅ Restored from $label"
+              return 0
+            fi
+            echo "⚠️  $label extraction failed"
+            return 1
           }
 
           if [[ "$RESTORE_SOURCE" == "none" ]]; then
@@ -104,7 +100,7 @@ jobs:
           # --- A. Private repo chunks ---
           if [[ -z "$RESTORED" && ("$RESTORE_SOURCE" == "repo" || "$RESTORE_SOURCE" == "all") ]]; then
             echo "=== Trying REPO ==="
-            if git clone "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git" state-repo 2>/dev/null; then
+            if git clone --depth 1 "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git" state-repo 2>/dev/null; then
               if ls state-repo/chunks/state_part_* 1>/dev/null 2>&1; then
                 cat state-repo/chunks/state_part_* > "$TMPDIR/repo.tar.gz.enc"
                 if decrypt_blob "$TMPDIR/repo.tar.gz.enc" "$TMPDIR/repo.tar.gz"; then
@@ -112,7 +108,11 @@ jobs:
                     RESTORED="REPO"
                   fi
                 fi
+              else
+                echo "⚠️  No repo chunks found"
               fi
+            else
+              echo "⚠️  Repo clone failed"
             fi
             rm -f "$TMPDIR/repo.tar.gz.enc" "$TMPDIR/repo.tar.gz"
             rm -rf state-repo
@@ -126,30 +126,58 @@ jobs:
             if [[ -n "$ART_ID" && "$ART_ID" != "null" ]]; then
               gh api "repos/${{ github.repository }}/actions/artifacts/${ART_ID}/zip" > "$TMPDIR/artifact.zip"
               rm -rf "$TMPDIR/artifact" && unzip -o "$TMPDIR/artifact.zip" -d "$TMPDIR/artifact" >/dev/null
-              if decrypt_blob "$TMPDIR/artifact/state.tar.gz.enc" "$TMPDIR/artifact.tar.gz"; then
-                if validate_and_extract "$TMPDIR/artifact.tar.gz" "ARTIFACT"; then
-                  RESTORED="ARTIFACT"
+              # Artifact step uploads with no compression, so paths are preserved relative
+              # to /home/runner/tmp/artifact-out (least common ancestor). Find the enc file.
+              ENC_FILE=$(find "$TMPDIR/artifact" -type f -name 'state.tar.gz.enc' | head -1)
+              if [[ -n "$ENC_FILE" ]]; then
+                if decrypt_blob "$ENC_FILE" "$TMPDIR/artifact.tar.gz"; then
+                  if validate_and_extract "$TMPDIR/artifact.tar.gz" "ARTIFACT"; then
+                    RESTORED="ARTIFACT"
+                  fi
                 fi
+              else
+                echo "⚠️  state.tar.gz.enc not found in artifact"
               fi
+            else
+              echo "⚠️  No artifact found"
             fi
             rm -f "$TMPDIR/artifact.zip" "$TMPDIR/artifact.tar.gz"
             rm -rf "$TMPDIR/artifact"
           fi
 
-          # --- C. Release ---
+          # --- C. Release (fallback-safe, handles split parts) ---
           if [[ -z "$RESTORED" && ("$RESTORE_SOURCE" == "release" || "$RESTORE_SOURCE" == "all") ]]; then
             echo "=== Trying RELEASE ==="
-            rm -rf "$TMPDIR/release" && mkdir -p "$TMPDIR/release"
-            if gh release download --repo "${{ github.repository }}" \
-                 --pattern 'state.tar.gz.enc' --dir "$TMPDIR/release" 2>/dev/null; then
-              if decrypt_blob "$TMPDIR/release/state.tar.gz.enc" "$TMPDIR/release.tar.gz"; then
-                if validate_and_extract "$TMPDIR/release.tar.gz" "RELEASE"; then
-                  RESTORED="RELEASE"
-                fi
+            TAG=$(gh release list --repo "${{ github.repository }}" --limit 50 \
+              --json tagName,assets \
+              --jq '[.[] | select(any(.assets[]?; .name | startswith("state.tar.gz.enc")))] | first | .tagName' \
+              2>/dev/null || echo "")
+            if [[ -n "$TAG" && "$TAG" != "null" ]]; then
+              echo "Using release tag: $TAG"
+              rm -rf "$TMPDIR/release" && mkdir -p "$TMPDIR/release"
+              gh release download "$TAG" --repo "${{ github.repository }}" \
+                --pattern 'state.tar.gz.enc*' --dir "$TMPDIR/release" 2>/dev/null || true
+
+              # If split parts exist, concatenate them into a single blob
+              if ls "$TMPDIR"/release/state.tar.gz.enc.part_* 1>/dev/null 2>&1; then
+                cat "$TMPDIR"/release/state.tar.gz.enc.part_* > "$TMPDIR/release/state.tar.gz.enc"
+                rm -f "$TMPDIR"/release/state.tar.gz.enc.part_*
               fi
+
+              if [ -s "$TMPDIR/release/state.tar.gz.enc" ]; then
+                if decrypt_blob "$TMPDIR/release/state.tar.gz.enc" "$TMPDIR/release.tar.gz"; then
+                  if validate_and_extract "$TMPDIR/release.tar.gz" "RELEASE"; then
+                    RESTORED="RELEASE"
+                  fi
+                fi
+              else
+                echo "⚠️  Release $TAG has no usable asset"
+              fi
+              rm -f "$TMPDIR/release/state.tar.gz.enc" "$TMPDIR/release.tar.gz"
+              rm -rf "$TMPDIR/release"
+            else
+              echo "⚠️  No release with a state.tar.gz.enc asset found"
             fi
-            rm -f "$TMPDIR/release/state.tar.gz.enc" "$TMPDIR/release.tar.gz"
-            rm -rf "$TMPDIR/release"
           fi
 
           # --- D. Post-restore cleanup ---
@@ -158,15 +186,14 @@ jobs:
             sudo chown -R "$TARGET_USER:$TARGET_USER" "/home/$TARGET_USER" 2>/dev/null || true
             echo "Fixed ownership of /home/$TARGET_USER"
           fi
-
-          # Free temp dir
           rm -rf "$TMPDIR" 2>/dev/null || true
 
+          # --- E. Hard fail if nothing was restored ---
           if [[ -z "$RESTORED" ]]; then
-            echo "⚠️  No source successfully restored."
-          else
-            echo "✅ Restore complete: $RESTORED"
+            echo "❌ No source successfully restored (source=$RESTORE_SOURCE)."
+            exit 1
           fi
+          echo "✅ Restore complete: $RESTORED"
 
       # ============================================================
       # 3. PAYLOAD
@@ -176,21 +203,16 @@ jobs:
           set -euo pipefail
           export TMPDIR=/home/runner/tmp
           mkdir -p "$TMPDIR"
-
           TARGET_USER="${{ github.event.inputs.worker_id }}"
-
           if ! id "$TARGET_USER" &>/dev/null; then
             sudo useradd -m -s /bin/bash "$TARGET_USER"
             sudo usermod -aG sudo "$TARGET_USER"
           fi
-
           sudo mkdir -p "/home/$TARGET_USER"
           sudo chown -R "$TARGET_USER:$TARGET_USER" "/home/$TARGET_USER"
           sudo chmod 755 "/home/$TARGET_USER"
-
           echo "$TARGET_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/99-$TARGET_USER >/dev/null
           sudo chmod 0440 /etc/sudoers.d/99-$TARGET_USER
-
           if [ -f "/home/$TARGET_USER/.cloud_init" ]; then
             echo "Launching .cloud_init..."
             sudo -u "$TARGET_USER" bash "/home/$TARGET_USER/.cloud_init" > /dev/null 2>&1 &
@@ -200,7 +222,6 @@ jobs:
           else
             echo "No .cloud_init found, running idle."
           fi
-
           MAX_TICKS=$(( (5 * 60 + 20) * 60 / 10 ))
           for i in $(seq 1 $MAX_TICKS); do
             if [ -f /tmp/stop_worker ]; then
@@ -225,7 +246,6 @@ jobs:
           set -euo pipefail
           export TMPDIR=/home/runner/tmp
           mkdir -p "$TMPDIR"
-
           echo "Finalizing state..."
           mkdir -p /home/runner/work
 
@@ -316,13 +336,12 @@ jobs:
 
           sha256sum "$TMPDIR/state.tar.gz.enc" | awk '{print $1}' > "$TMPDIR/state.sha256"
           LOCAL_HASH=$(cat "$TMPDIR/state.sha256")
+          STATE_SIZE=$(stat -c%s "$TMPDIR/state.tar.gz.enc")
           echo "LOCAL HASH: $LOCAL_HASH"
-          echo "Encrypted size: $(du -h "$TMPDIR/state.tar.gz.enc" | cut -f1)"
+          echo "Encrypted size: $(numfmt --to=iec "$STATE_SIZE") ($STATE_SIZE bytes)"
 
-          # ---- Post-tar content check (single pass) ----
+          # ---- Post-tar content check (single pass, decrypt-stream) ----
           echo "=== Post-tar content check ==="
-          sudo tar -tzf "$TMPDIR/state.tar.gz.enc" >/dev/null 2>&1 || true
-          # We can't list an encrypted file; decrypt without extracting to /tmp
           openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 -pass pass:"$ENC_PASS" \
             -in "$TMPDIR/state.tar.gz.enc" 2>/dev/null | tar -tzf - > "$TMPDIR/tar-list.txt" 2>/dev/null || true
           HERMES_COUNT=$(grep -c '\.hermes' "$TMPDIR/tar-list.txt" 2>/dev/null || echo 0)
@@ -339,58 +358,70 @@ jobs:
           cp "$TMPDIR/state.sha256"      "$TMPDIR/artifact-out/"
 
           # ============================================================
-          # Fresh clone for backup repo
+          # Repo backup (guarded: skip if > ~1.9 GB, push cannot handle it)
           # ============================================================
-          rm -rf "$TMPDIR/backup-repo"
-          if git clone "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git" "$TMPDIR/backup-repo" 2>/dev/null; then
-            echo "Cloned existing backup repo"
+          if [ "$STATE_SIZE" -gt 1900000000 ]; then
+            echo "⚠️  Encrypted state ${STATE_SIZE}B exceeds repo push limit; skipping repo backup."
+            echo "    (artifact + split release carry the state)"
           else
-            echo "Backup repo empty or clone failed, initializing fresh"
-            mkdir -p "$TMPDIR/backup-repo"
+            rm -rf "$TMPDIR/backup-repo"
+            if git clone --depth 1 "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git" "$TMPDIR/backup-repo" 2>/dev/null; then
+              echo "Cloned existing backup repo"
+            else
+              echo "Backup repo empty or clone failed, initializing fresh"
+              mkdir -p "$TMPDIR/backup-repo"
+              cd "$TMPDIR/backup-repo"
+              git init
+              git remote add origin "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git"
+            fi
             cd "$TMPDIR/backup-repo"
-            git init
-            git remote add origin "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git"
-          fi
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git checkout --orphan temp-branch 2>/dev/null || git checkout temp-branch
+            git rm -rf --cached . >/dev/null 2>&1 || true
+            git clean -fdx >/dev/null 2>&1 || true
 
-          cd "$TMPDIR/backup-repo"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout --orphan temp-branch 2>/dev/null || git checkout temp-branch
-          git rm -rf --cached . >/dev/null 2>&1 || true
-          git clean -fdx >/dev/null 2>&1 || true
+            mkdir -p chunks
+            rm -f chunks/state_part_*
+            split -b 50M "$TMPDIR/state.tar.gz.enc" chunks/state_part_
+            cp "$TMPDIR/state.sha256" ./state.sha256
 
-          mkdir -p chunks
-          rm -f chunks/state_part_*
-          split -b 50M "$TMPDIR/state.tar.gz.enc" chunks/state_part_
-          cp "$TMPDIR/state.sha256" ./state.sha256
+            git add -A
+            git commit -m "Automated State Finalization [skip ci]" || echo "nothing to commit"
+            git branch -M main
 
-          git add -A
-          git commit -m "Automated State Finalization [skip ci]" || echo "nothing to commit"
-          git branch -M main
-
-          # Non-fatal push
-          if git push -f origin main 2>"$TMPDIR/push-error.log"; then
-            echo "✅ Repo push succeeded"
-          else
-            echo "⚠️  Repo push failed — continuing"
-            head -5 "$TMPDIR/push-error.log" || true
+            if git push -f origin main 2>"$TMPDIR/push-error.log"; then
+              echo "✅ Repo push succeeded"
+            else
+              echo "⚠️  Repo push failed — continuing"
+              head -5 "$TMPDIR/push-error.log" || true
+            fi
           fi
 
           # ============================================================
-          # Create release
+          # Create release with SPLIT parts (each < 2 GiB hard limit)
           # ============================================================
           TAG="state-$(date +%Y%m%d-%H%M%S)"
           echo "$TAG" > "$TMPDIR/state-tag.txt"
-          echo "Creating release: $TAG"
+
+          mkdir -p "$TMPDIR/release-parts"
+          # 1900 MiB chunks keep every asset safely under GitHub's 2 GiB cap
+          split -b 1900M "$TMPDIR/state.tar.gz.enc" "$TMPDIR/release-parts/state.tar.gz.enc.part_"
+          cp "$TMPDIR/state.sha256" "$TMPDIR/release-parts/"
+
+          PART_COUNT=$(ls "$TMPDIR"/release-parts/state.tar.gz.enc.part_* 2>/dev/null | wc -l)
+          echo "Creating release: $TAG ($PART_COUNT part(s) + sha256)"
           if gh release create "$TAG" \
               --repo "${{ github.repository }}" \
               --title "Encrypted State $TAG" \
               --notes "sha256: $LOCAL_HASH" \
-              "$TMPDIR/state.tar.gz.enc" "$TMPDIR/state.sha256"; then
+              "$TMPDIR"/release-parts/state.tar.gz.enc.part_* \
+              "$TMPDIR"/release-parts/state.sha256; then
             echo "✅ Release $TAG created"
           else
             echo "⚠️  Release creation failed (continuing)"
           fi
+          rm -rf "$TMPDIR/release-parts"
 
       # ============================================================
       # 5. UPLOAD ARTIFACT
@@ -417,50 +448,64 @@ jobs:
         run: |
           set -euo pipefail
           export TMPDIR=/home/runner/tmp
-
           if [ ! -f "$TMPDIR/state.sha256" ]; then
             echo "❌ $TMPDIR/state.sha256 missing — finalize step failed."
             exit 1
           fi
-
           LOCAL_HASH=$(cat "$TMPDIR/state.sha256")
+          STATE_SIZE=$(stat -c%s "$TMPDIR/state.tar.gz.enc" 2>/dev/null || echo 0)
 
-          # Repo — fetch from remote, not local clone
-          rm -rf "$TMPDIR/remote-repo"
-          if git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository_owner }}/${{ secrets.BACKUP_REPO }}.git" "$TMPDIR/remote-repo" 2>/dev/null; then
-            if ls "$TMPDIR/remote-repo/chunks/state_part_*" 1>/dev/null 2>&1; then
-              cat "$TMPDIR/remote-repo/chunks/state_part_*" > "$TMPDIR/from_repo.enc"
-              REPO_HASH=$(sha256sum "$TMPDIR/from_repo.enc" | awk '{print $1}')
+          # ---- Repo ----
+          REPO_HASH="SKIPPED"
+          if [ "$STATE_SIZE" -le 1900000000 ]; then
+            rm -rf "$TMPDIR/remote-repo"
+            if git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository_owner }}/${{ secrets.BACKUP_REPO }}.git" "$TMPDIR/remote-repo" 2>/dev/null; then
+              if ls "$TMPDIR/remote-repo/chunks/state_part_*" 1>/dev/null 2>&1; then
+                cat "$TMPDIR/remote-repo/chunks/state_part_*" > "$TMPDIR/from_repo.enc"
+                REPO_HASH=$(sha256sum "$TMPDIR/from_repo.enc" | awk '{print $1}')
+              else
+                REPO_HASH="MISSING"
+              fi
             else
-              REPO_HASH="MISSING"
+              REPO_HASH="CLONE_FAILED"
             fi
+            rm -rf "$TMPDIR/remote-repo" "$TMPDIR/from_repo.enc"
           else
-            REPO_HASH="CLONE_FAILED"
+            echo "Repo check skipped: state > repo push limit"
           fi
-          rm -rf "$TMPDIR/remote-repo" "$TMPDIR/from_repo.enc"
 
-          # Artifact
+          # ---- Artifact ----
+          ART_HASH="MISSING"
           ART_ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=state-backup" \
             --jq '.artifacts | sort_by(.created_at) | last | .id' 2>/dev/null || echo "")
           if [[ -n "$ART_ID" && "$ART_ID" != "null" ]]; then
             gh api "repos/${{ github.repository }}/actions/artifacts/${ART_ID}/zip" > "$TMPDIR/art.zip"
             rm -rf "$TMPDIR/art" && unzip -o "$TMPDIR/art.zip" -d "$TMPDIR/art" >/dev/null
-            ART_HASH=$(sha256sum "$TMPDIR/art/state.tar.gz.enc" | awk '{print $1}')
-          else
-            ART_HASH="MISSING"
+            ART_FILE=$(find "$TMPDIR/art" -type f -name 'state.tar.gz.enc' | head -1)
+            if [[ -n "$ART_FILE" ]]; then
+              ART_HASH=$(sha256sum "$ART_FILE" | awk '{print $1}')
+            fi
           fi
           rm -f "$TMPDIR/art.zip"
           rm -rf "$TMPDIR/art"
 
-          # Release — only the one created this run
+          # ---- Release (this run's tag; handles split parts) ----
           REL_HASH="NOT_CREATED"
           if [ -f "$TMPDIR/state-tag.txt" ]; then
             TAG=$(cat "$TMPDIR/state-tag.txt")
             if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
               rm -rf "$TMPDIR/rel" && mkdir -p "$TMPDIR/rel"
               gh release download "$TAG" --repo "${{ github.repository }}" \
-                --pattern 'state.tar.gz.enc' --dir "$TMPDIR/rel" 2>/dev/null
-              REL_HASH=$(sha256sum "$TMPDIR/rel/state.tar.gz.enc" 2>/dev/null | awk '{print $1}')
+                --pattern 'state.tar.gz.enc*' --dir "$TMPDIR/rel" 2>/dev/null || true
+              if ls "$TMPDIR"/rel/state.tar.gz.enc.part_* 1>/dev/null 2>&1; then
+                cat "$TMPDIR"/rel/state.tar.gz.enc.part_* > "$TMPDIR/rel/state.tar.gz.enc"
+                rm -f "$TMPDIR"/rel/state.tar.gz.enc.part_*
+              fi
+              if [ -s "$TMPDIR/rel/state.tar.gz.enc" ]; then
+                REL_HASH=$(sha256sum "$TMPDIR/rel/state.tar.gz.enc" | awk '{print $1}')
+              else
+                REL_HASH="MISSING"
+              fi
               rm -rf "$TMPDIR/rel"
             fi
           fi
@@ -470,15 +515,15 @@ jobs:
           echo "ART   : $ART_HASH"
           echo "REL   : $REL_HASH"
 
-          # Warning-only mismatch (repo push may exceed GitHub limits)
           MATCH=0
-          [ "$LOCAL_HASH" = "$REPO_HASH" ] && MATCH=$((MATCH+1))
-          [ "$LOCAL_HASH" = "$ART_HASH" ]  && MATCH=$((MATCH+1))
-          [ "$LOCAL_HASH" = "$REL_HASH" ]  && MATCH=$((MATCH+1))
+          [ "$LOCAL_HASH" = "$REPO_HASH" ] && MATCH=$((MATCH+1)) || true
+          [ "$LOCAL_HASH" = "$ART_HASH" ]  && MATCH=$((MATCH+1)) || true
+          [ "$LOCAL_HASH" = "$REL_HASH" ]  && MATCH=$((MATCH+1)) || true
 
+          # Need at least 2 matching sources (repo may be legitimately skipped on huge states)
           if [ "$MATCH" -ge 2 ]; then
             echo "✅ At least 2 sources match."
           else
-            echo "❌ Fewer than 2 sources match."
+            echo "❌ Fewer than 2 sources match ($MATCH)."
             exit 1
           fi
