@@ -35,6 +35,10 @@ jobs:
 
       # ============================================================
       # 2. RESTORE
+      #    Order for "all": RELEASE -> ARTIFACT -> REPO
+      #    Release and artifact are written every run (fresh).
+      #    Repo is only written when state < ~1.9 GB, so it is the
+      #    stalest source and MUST be tried last.
       # ============================================================
       - name: Fetch Environment State
         env:
@@ -97,55 +101,9 @@ jobs:
 
           RESTORED=""
 
-          # --- A. Private repo chunks ---
-          if [[ -z "$RESTORED" && ("$RESTORE_SOURCE" == "repo" || "$RESTORE_SOURCE" == "all") ]]; then
-            echo "=== Trying REPO ==="
-            if git clone --depth 1 "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git" state-repo 2>/dev/null; then
-              if ls state-repo/chunks/state_part_* 1>/dev/null 2>&1; then
-                cat state-repo/chunks/state_part_* > "$TMPDIR/repo.tar.gz.enc"
-                if decrypt_blob "$TMPDIR/repo.tar.gz.enc" "$TMPDIR/repo.tar.gz"; then
-                  if validate_and_extract "$TMPDIR/repo.tar.gz" "REPO"; then
-                    RESTORED="REPO"
-                  fi
-                fi
-              else
-                echo "⚠️  No repo chunks found"
-              fi
-            else
-              echo "⚠️  Repo clone failed"
-            fi
-            rm -f "$TMPDIR/repo.tar.gz.enc" "$TMPDIR/repo.tar.gz"
-            rm -rf state-repo
-          fi
-
-          # --- B. Artifact ---
-          if [[ -z "$RESTORED" && ("$RESTORE_SOURCE" == "artifact" || "$RESTORE_SOURCE" == "all") ]]; then
-            echo "=== Trying ARTIFACT ==="
-            ART_ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=state-backup" \
-              --jq '.artifacts | sort_by(.created_at) | last | .id' 2>/dev/null || echo "")
-            if [[ -n "$ART_ID" && "$ART_ID" != "null" ]]; then
-              gh api "repos/${{ github.repository }}/actions/artifacts/${ART_ID}/zip" > "$TMPDIR/artifact.zip"
-              rm -rf "$TMPDIR/artifact" && unzip -o "$TMPDIR/artifact.zip" -d "$TMPDIR/artifact" >/dev/null
-              # Artifact step uploads with no compression, so paths are preserved relative
-              # to /home/runner/tmp/artifact-out (least common ancestor). Find the enc file.
-              ENC_FILE=$(find "$TMPDIR/artifact" -type f -name 'state.tar.gz.enc' | head -1)
-              if [[ -n "$ENC_FILE" ]]; then
-                if decrypt_blob "$ENC_FILE" "$TMPDIR/artifact.tar.gz"; then
-                  if validate_and_extract "$TMPDIR/artifact.tar.gz" "ARTIFACT"; then
-                    RESTORED="ARTIFACT"
-                  fi
-                fi
-              else
-                echo "⚠️  state.tar.gz.enc not found in artifact"
-              fi
-            else
-              echo "⚠️  No artifact found"
-            fi
-            rm -f "$TMPDIR/artifact.zip" "$TMPDIR/artifact.tar.gz"
-            rm -rf "$TMPDIR/artifact"
-          fi
-
-          # --- C. Release (fallback-safe, handles split parts) ---
+          # ------------------------------------------------------------
+          # C1. Release (fresh, preferred)
+          # ------------------------------------------------------------
           if [[ -z "$RESTORED" && ("$RESTORE_SOURCE" == "release" || "$RESTORE_SOURCE" == "all") ]]; then
             echo "=== Trying RELEASE ==="
             TAG=$(gh release list --repo "${{ github.repository }}" --limit 50 \
@@ -158,7 +116,7 @@ jobs:
               gh release download "$TAG" --repo "${{ github.repository }}" \
                 --pattern 'state.tar.gz.enc*' --dir "$TMPDIR/release" 2>/dev/null || true
 
-              # If split parts exist, concatenate them into a single blob
+              # Concatenate split parts in alphabetical order (part_aa, part_ab, …)
               if ls "$TMPDIR"/release/state.tar.gz.enc.part_* 1>/dev/null 2>&1; then
                 cat "$TMPDIR"/release/state.tar.gz.enc.part_* > "$TMPDIR/release/state.tar.gz.enc"
                 rm -f "$TMPDIR"/release/state.tar.gz.enc.part_*
@@ -178,6 +136,61 @@ jobs:
             else
               echo "⚠️  No release with a state.tar.gz.enc asset found"
             fi
+          fi
+
+          # ------------------------------------------------------------
+          # C2. Artifact (fresh, second)
+          # ------------------------------------------------------------
+          if [[ -z "$RESTORED" && ("$RESTORE_SOURCE" == "artifact" || "$RESTORE_SOURCE" == "all") ]]; then
+            echo "=== Trying ARTIFACT ==="
+            ART_ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=state-backup" \
+              --jq '.artifacts | sort_by(.created_at) | last | .id' 2>/dev/null || echo "")
+            if [[ -n "$ART_ID" && "$ART_ID" != "null" ]]; then
+              gh api "repos/${{ github.repository }}/actions/artifacts/${ART_ID}/zip" > "$TMPDIR/artifact.zip"
+              rm -rf "$TMPDIR/artifact" && unzip -o "$TMPDIR/artifact.zip" -d "$TMPDIR/artifact" >/dev/null
+              # upload-artifact@v4 nests paths under the least common ancestor,
+              # so locate state.tar.gz.enc anywhere inside the unzipped artifact.
+              ENC_FILE=$(find "$TMPDIR/artifact" -type f -name 'state.tar.gz.enc' | head -1)
+              if [[ -n "$ENC_FILE" ]]; then
+                if decrypt_blob "$ENC_FILE" "$TMPDIR/artifact.tar.gz"; then
+                  if validate_and_extract "$TMPDIR/artifact.tar.gz" "ARTIFACT"; then
+                    RESTORED="ARTIFACT"
+                  fi
+                fi
+              else
+                echo "⚠️  state.tar.gz.enc not found in artifact"
+              fi
+            else
+              echo "⚠️  No artifact found"
+            fi
+            rm -f "$TMPDIR/artifact.zip" "$TMPDIR/artifact.tar.gz"
+            rm -rf "$TMPDIR/artifact"
+          fi
+
+          # ------------------------------------------------------------
+          # C3. Repo (legacy, last — may be stale)
+          # ------------------------------------------------------------
+          if [[ -z "$RESTORED" && ("$RESTORE_SOURCE" == "repo" || "$RESTORE_SOURCE" == "all") ]]; then
+            echo "=== Trying REPO (stale fallback) ==="
+            if git clone --depth 1 "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git" state-repo 2>/dev/null; then
+              if ls state-repo/chunks/state_part_* 1>/dev/null 2>&1; then
+                REPO_DATE=$(git -C state-repo log -1 --format=%cI 2>/dev/null || echo "unknown")
+                echo "⚠️  Repo chunks last updated: $REPO_DATE"
+                echo "⚠️  If this is older than your latest release/artifact, the state is stale."
+                cat state-repo/chunks/state_part_* > "$TMPDIR/repo.tar.gz.enc"
+                if decrypt_blob "$TMPDIR/repo.tar.gz.enc" "$TMPDIR/repo.tar.gz"; then
+                  if validate_and_extract "$TMPDIR/repo.tar.gz" "REPO"; then
+                    RESTORED="REPO"
+                  fi
+                fi
+              else
+                echo "⚠️  No repo chunks found"
+              fi
+            else
+              echo "⚠️  Repo clone failed"
+            fi
+            rm -f "$TMPDIR/repo.tar.gz.enc" "$TMPDIR/repo.tar.gz"
+            rm -rf state-repo
           fi
 
           # --- D. Post-restore cleanup ---
